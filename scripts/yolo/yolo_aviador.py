@@ -6,7 +6,7 @@ from pythonosc import udp_client
 from ultralytics import YOLO
 
 
-BASE_DIR = Path(__file__).resolve().parent.parent.parent
+BASE_DIR = Path(__file__).resolve().parent.parent.parent.parent
 MODEL_CANDIDATES = (
 	BASE_DIR / "runs" / "segment" / "train-3obj" / "weights" / "best.pt",
 )

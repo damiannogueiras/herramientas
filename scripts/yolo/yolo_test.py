@@ -6,7 +6,7 @@ from pythonosc import udp_client
 from ultralytics import YOLOE
 
 
-BASE_DIR = Path(__file__).resolve().parent.parent.parent
+BASE_DIR = Path(__file__).resolve().parent.parent.parent.parent
 MODEL_PATH = BASE_DIR / "yoloe-26s-seg.pt"
 CLASE_OBJETIVO = "cup"
 

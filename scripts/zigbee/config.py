@@ -2,6 +2,7 @@
 """Empareja y controla dispositivos Zigbee con el dongle Sonoff (EFR32 + zigpy).
 
 Uso:
+    python herramientas/scripts/zigbee/config.py discover
     python scripts/zigbee/config.py pair                     # abre la red 120 s
     python scripts/zigbee/config.py devices                  # lista dispositivos
     python scripts/zigbee/config.py on -d 0x1234              # enciende
@@ -12,30 +13,155 @@ Uso:
 import argparse
 import asyncio
 import logging
+import os
 import sys
+import tempfile
+from pathlib import Path
 
 import zigpy.config
 import zigpy.exceptions
 from bellows.zigbee.application import ControllerApplication
 
-PUERTO = "/dev/cu.usbserial-3130"
-BASE_DATOS = "zigbee.db"
-CANAL = 15
-CLUSTER_ONOFF = 0x0006
+from config_comun import (
+    ARCHIVO_ENV,
+    BASE_DATOS,
+    CANAL,
+    CLUSTER_ONOFF,
+    PUERTO,
+    guardar_puerto,
+)
 
 
-def hacer_config():
+def hacer_config(puerto=PUERTO, base_datos=BASE_DATOS):
     # Sin CONFIG_SCHEMA: ControllerApplication ya valida el dict internamente
     # (validarlo dos veces rompe la configuración de proveedores OTA).
     return {
         zigpy.config.CONF_DEVICE: {
-            zigpy.config.CONF_DEVICE_PATH: PUERTO,
+            zigpy.config.CONF_DEVICE_PATH: puerto,
         },
-        zigpy.config.CONF_DATABASE: BASE_DATOS,
+        zigpy.config.CONF_DATABASE: base_datos,
         zigpy.config.CONF_NWK: {
             zigpy.config.CONF_NWK_CHANNEL: CANAL,
         },
     }
+
+
+def listar_puertos():
+    """Muestra los puertos serie detectados y sus identificadores USB."""
+    try:
+        from serial.tools import list_ports
+    except ImportError as error:
+        raise RuntimeError(
+            "Falta pyserial para descubrir puertos. Instálalo en venvTD311."
+        ) from error
+
+    puertos = [
+        puerto
+        for puerto in list_ports.comports()
+        if puerto.vid is not None and puerto.pid is not None
+    ]
+    if not puertos:
+        print("No se detectaron puertos serie USB con VID/PID.")
+        return []
+
+    print("Puertos serie detectados:")
+    for indice, puerto in enumerate(puertos, start=1):
+        identificador_usb = (
+            f"{puerto.vid:04x}:{puerto.pid:04x}"
+            if puerto.vid is not None and puerto.pid is not None
+            else "VID/PID no disponible"
+        )
+        marca = " [configurado]" if puerto.device == PUERTO else ""
+        print(
+            f"  {indice}. {puerto.device} — {puerto.description} "
+            f"(USB {identificador_usb}; fabricante={puerto.manufacturer or '?'}; "
+            f"producto={puerto.product or '?'}; serie={puerto.serial_number or '?'})"
+            f"{marca}"
+        )
+    return puertos
+
+
+async def comprobar_dongle(puerto):
+    """Comprueba si un puerto responde al protocolo del coordinador Bellows/EZSP."""
+    app = None
+    with tempfile.TemporaryDirectory(prefix="zigbee-discovery-") as temporal:
+        base_temporal = str(Path(temporal) / "zigbee.db")
+        try:
+            app = await ControllerApplication.new(
+                hacer_config(puerto, base_temporal),
+                auto_form=False,
+            )
+        except zigpy.exceptions.NetworkNotFormed:
+            print(
+                f"El puerto {puerto} respondió a Bellows/EZSP, pero no hay una "
+                "red formada en la base temporal. Dongle compatible detectado."
+            )
+            return True
+        except (OSError, TimeoutError, zigpy.exceptions.ZigbeeException) as error:
+            print(f"No se pudo validar {puerto} como dongle Zigbee: {error}")
+            return False
+
+        try:
+            print(
+                f"Dongle Bellows/EZSP verificado en {puerto}. "
+                f"IEEE={app.state.node_info.ieee}; "
+                f"canal={app.state.network_info.channel}."
+            )
+            return True
+        finally:
+            await app.shutdown()
+
+
+async def descubrir_puerto(puerto_indicado=None):
+    """Enumera puertos, permite elegir uno y verifica la respuesta del dongle."""
+    try:
+        puertos = listar_puertos()
+    except RuntimeError as error:
+        print(error, file=sys.stderr)
+        return 1
+
+    if puerto_indicado:
+        puerto_elegido = puerto_indicado
+    elif not puertos:
+        return 1
+    elif len(puertos) == 1:
+        puerto_elegido = puertos[0].device
+    else:
+        if not sys.stdin.isatty():
+            print(
+                "Hay varios puertos. Ejecuta discover --puerto RUTA para "
+                "seleccionar uno sin interacción.",
+                file=sys.stderr,
+            )
+            return 1
+        try:
+            seleccion = input("Número del puerto que quieres comprobar: ").strip()
+            indice = int(seleccion) - 1
+            puerto_elegido = puertos[indice].device
+        except (ValueError, IndexError):
+            print("Selección de puerto no válida.", file=sys.stderr)
+            return 1
+
+    if not await comprobar_dongle(puerto_elegido):
+        return 1
+
+    try:
+        guardar_puerto(puerto_elegido)
+    except OSError as error:
+        print(
+            f"El dongle respondió, pero no se pudo guardar su puerto: {error}",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"Puerto guardado en {ARCHIVO_ENV}; config.py y lampara.py lo usarán.")
+    puerto_exportado = os.environ.get("ZIGBEE_PUERTO")
+    if puerto_exportado and puerto_exportado != puerto_elegido:
+        print(
+            "La variable ZIGBEE_PUERTO ya exportada tiene prioridad sobre .env. "
+            "Ejecuta 'unset ZIGBEE_PUERTO' para usar el puerto guardado."
+        )
+    return 0
 
 
 def dispositivos(app):
@@ -128,8 +254,12 @@ def parse_args():
         "accion",
         nargs="?",
         default="pair",
-        choices=("pair", "devices", "on", "off", "toggle"),
-        help="pair (por defecto), devices, on, off o toggle",
+        choices=("discover", "pair", "devices", "on", "off", "toggle"),
+        help="discover, pair (por defecto), devices, on, off o toggle",
+    )
+    parser.add_argument(
+        "--puerto",
+        help="puerto serie que se quiere comprobar con la acción discover",
     )
     parser.add_argument(
         "-d", "--dispositivo", help="IEEE, NWK (0x1234), fabricante o modelo"
@@ -141,6 +271,8 @@ def parse_args():
     args = parser.parse_args()
     if not 1 <= args.segundos <= 254:
         parser.error("--segundos debe estar entre 1 y 254")
+    if args.puerto and args.accion != "discover":
+        parser.error("--puerto solo se puede usar con la acción discover")
     return args
 
 
@@ -148,6 +280,9 @@ async def main():
     args = parse_args()
     if args.debug:
         logging.basicConfig(level=logging.DEBUG)
+
+    if args.accion == "discover":
+        return await descubrir_puerto(args.puerto)
 
     try:
         app = await ControllerApplication.new(

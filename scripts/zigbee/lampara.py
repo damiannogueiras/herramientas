@@ -13,16 +13,13 @@ import zigpy.config
 import zigpy.exceptions
 from bellows.zigbee.application import ControllerApplication
 
+from config_comun import BASE_DATOS, CANAL, CLUSTER_ONOFF, PUERTO
 
-PUERTO = "/dev/cu.usbserial-3130"
-BASE_DATOS = "zigbee.db"
-CANAL = 15
 DIRECCION_NWK = 0xFF47
-CLUSTER_ONOFF = 0x0006
 OSC_HOST = "127.0.0.1"
-OSC_PORT = 7000
+OSC_PORT = 10000
 OSC_SERVER_HOST = "127.0.0.1"
-OSC_SERVER_PORT = 7001
+OSC_SERVER_PORT = 10001
 
 
 def hacer_config():
@@ -143,14 +140,14 @@ def crear_dispatcher(cola):
         cola: asyncio.Queue donde se encolan los comandos validados.
 
     Devuelve:
-        Dispatcher: dispatcher que acepta los mensajes /lampara con "a", "s" o "d",
-            y /lampara/ka, /lampara/ks o /lampara/kd con un valor numérico.
+        Dispatcher: dispatcher que acepta únicamente /lampara/on,
+            /lampara/off y /lampara/toggle con el valor numérico 1.
     """
     osc_dispatcher = dispatcher.Dispatcher()
     valores_por_ruta = {
-        "/lampara/ka": 1,
-        "/lampara/ks": 2,
-        "/lampara/kd": 0,
+        "/lampara/on": 1,
+        "/lampara/off": 0,
+        "/lampara/toggle": 2,
     }
 
     def recibir(address, *args):
@@ -163,43 +160,36 @@ def crear_dispatcher(cola):
         Devuelve:
             None.
         """
-        if address in valores_por_ruta:
-            if len(args) != 1 or isinstance(args[0], bool) or not isinstance(
-                args[0], (int, float)
-            ):
-                print(
-                    f"OSC ignorado: {address} requiere un único valor numérico "
-                    f"0 o 1; recibido {args}.",
-                    flush=True,
-                )
-                return
-            if args[0] == 0:
-                return
-            if args[0] != 1:
-                print(
-                    f"OSC ignorado: {address} requiere el valor 0 o 1; "
-                    f"recibido {args}.",
-                    flush=True,
-                )
-                return
-            valor = valores_por_ruta[address]
-            etiqueta = address
-        elif address == "/lampara" and len(args) == 1 and args[0] in ("a", "s", "d"):
-            valor = {"d": 0, "a": 1, "s": 2}[args[0]]
-            etiqueta = f"/lampara {args[0]}"
-        else:
+        if address not in valores_por_ruta:
             print(
-                f"OSC ignorado: se esperaba /lampara con 'a', 's' o 'd', "
-                f"o /lampara/ka, /lampara/ks o /lampara/kd con 0 o 1; "
-                f"recibido {address} {args}.",
+                f"OSC ignorado: se esperaba /lampara/on, /lampara/off o "
+                f"/lampara/toggle con 1; recibido {address} {args}.",
+                flush=True,
+            )
+            return
+        if len(args) != 1 or isinstance(args[0], bool) or not isinstance(
+            args[0], (int, float)
+        ):
+            print(
+                f"OSC ignorado: {address} requiere un único valor numérico "
+                f"0 o 1 (se actúa con 1); recibido {args}.",
+                flush=True,
+            )
+            return
+        if args[0] == 0:
+            return
+        if args[0] != 1:
+            print(
+                f"OSC ignorado: {address} requiere el valor 0 o 1; "
+                f"recibido {args}.",
                 flush=True,
             )
             return
 
+        valor = valores_por_ruta[address]
         cola.put_nowait(("osc", valor))
-        print(f"OSC recibido: {etiqueta} -> {valor}.", flush=True)
+        print(f"OSC recibido: {address} -> {valor}.", flush=True)
 
-    osc_dispatcher.map("/lampara", recibir)
     for address in valores_por_ruta:
         osc_dispatcher.map(address, recibir)
     return osc_dispatcher
@@ -332,10 +322,13 @@ async def main():
                 f"Conectado a {device.ieee} (NWK=0x{DIRECCION_NWK:04x}). "
                 f"OSC escucha en {OSC_SERVER_HOST}:{OSC_SERVER_PORT}. "
                 "Teclas: 0 apaga, 1 enciende, 2 cambia estado, q sale. "
-                "Por OSC, envía /lampara con 'a'/'s'/'d' o las rutas "
-                "/lampara/ka, /lampara/ks y /lampara/kd con valor 1.",
+                "Por OSC, envía /lampara/on, /lampara/off o /lampara/toggle "
+                "con valor 1; el estado real se devuelve por /lampara/estado.",
                 flush=True,
             )
+            # Sincroniza el estado real al arrancar: si la lámpara ya estaba
+            # encendida, TouchDesigner debe recibirlo sin esperar a un comando.
+            await leer_y_enviar_estado(cluster, osc_client)
             while True:
                 comando = await cola.get()
                 if comando is None:
@@ -345,20 +338,15 @@ async def main():
                 if accion is None:
                     continue
 
-                if origen == "teclado":
-                    try:
-                        osc_client.send_message("/lampara", valor)
-                    except OSError as error:
-                        print(f"No se pudo enviar OSC /lampara: {error}", flush=True)
-                    else:
-                        print(f"OSC /lampara {valor} enviado.", flush=True)
-
                 try:
                     await getattr(cluster, accion)()
                 except (OSError, TimeoutError, zigpy.exceptions.ZigbeeException) as error:
                     print(f"Error al {accion}: {error}", flush=True)
                 else:
-                    print(f"{accion.upper()} enviado.", flush=True)
+                    print(f"[{origen}] {accion.upper()} enviado.", flush=True)
+                    # Da tiempo a que el dispositivo aplique el comando antes de
+                    # leer el atributo on_off (evita informar el estado anterior).
+                    await asyncio.sleep(0.25)
                     await leer_y_enviar_estado(cluster, osc_client)
         finally:
             if teclado_task is not None and not teclado_task.done():
